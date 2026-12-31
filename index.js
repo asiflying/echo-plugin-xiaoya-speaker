@@ -1,4 +1,7 @@
-/* EchoMusic -> 小雅 Home 音箱输出插件 (xiaoya-web) */
+/* EchoMusic -> 小雅 Home 音箱输出插件 (xiaoya-web)
+ * v1.2.0: 小雅模式下通过本地静音 WAV 流保持电脑无声，
+ *         直接复用 EchoMusic 原生音量滑块调节小雅硬件音量。
+ */
 const STORAGE_KEY = "settings";
 const DEFAULT_SETTINGS = {
   enabled: false,
@@ -51,20 +54,126 @@ function extractDurationSec(track, fallbackSec) {
   return raw > 10000 ? Math.round(raw / 1000) : Math.round(raw);
 }
 
-function volumeIconFor(vol) {
-  if (vol <= 0) return "tabler:volume-off";
-  if (vol < 50) return "tabler:volume-2";
-  return "tabler:volume";
-}
-
 function clampVolume(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return 0;
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
+function pickSilentSpec(durationSec) {
+  const dur = Math.max(10, Math.min(7200, Math.round(Number(durationSec) || 240)));
+  let sampleRate = 8000;
+  if (dur > 2400) sampleRate = 1000;
+  else if (dur > 1200) sampleRate = 2000;
+  else if (dur > 600) sampleRate = 4000;
+  const dataBytes = dur * sampleRate;
+  const totalBytes = 44 + dataBytes;
+  return { dur, sampleRate, dataBytes, totalBytes };
+}
+
+function buildSilentWavHeader(sampleRate, dataBytes) {
+  const buf = new ArrayBuffer(44);
+  const view = new DataView(buf);
+  const writeAscii = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true); // byte rate (mono * 8bit)
+  view.setUint16(32, 1, true); // block align
+  view.setUint16(34, 8, true); // bits per sample
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  return new Uint8Array(buf);
+}
+
+function buildSilentWavResponse(method, durationSec, rangeHeaderRaw) {
+  const { sampleRate, dataBytes, totalBytes } = pickSilentSpec(durationSec);
+  const header = buildSilentWavHeader(sampleRate, dataBytes);
+  const baseHeaders = {
+    "content-type": "audio/wav",
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+  };
+
+  if (String(method || "GET").toUpperCase() === "HEAD") {
+    return {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        "content-length": String(totalBytes),
+      },
+      body: new Uint8Array(0),
+    };
+  }
+
+  const rangeHeader = String(rangeHeaderRaw || "").trim();
+  const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+  if (match) {
+    let start = match[1] ? Number(match[1]) : 0;
+    let end = match[2] ? Number(match[2]) : totalBytes - 1;
+    if (!Number.isFinite(start) || start < 0) start = 0;
+    if (!match[1] && match[2]) {
+      // suffix range bytes=-N
+      const suffix = Number(match[2]);
+      start = Math.max(0, totalBytes - (Number.isFinite(suffix) ? suffix : 0));
+      end = totalBytes - 1;
+    }
+    if (!Number.isFinite(end) || end >= totalBytes) end = totalBytes - 1;
+    // Cap each ranged chunk to 512 KiB so seeking stays instant & low-memory
+    const maxChunk = 512 * 1024;
+    if (end - start + 1 > maxChunk) end = start + maxChunk - 1;
+    if (start >= totalBytes || start > end) {
+      return {
+        status: 416,
+        headers: {
+          ...baseHeaders,
+          "content-range": `bytes */${totalBytes}`,
+        },
+        body: new Uint8Array(0),
+      };
+    }
+    const len = end - start + 1;
+    const body = new Uint8Array(len);
+    body.fill(0x80); // unsigned 8-bit PCM silence
+    if (start < 44) {
+      const headerEnd = Math.min(44, end + 1);
+      body.set(header.subarray(start, headerEnd), 0);
+    }
+    return {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        "content-range": `bytes ${start}-${end}/${totalBytes}`,
+        "content-length": String(len),
+      },
+      body,
+    };
+  }
+
+  const body = new Uint8Array(totalBytes);
+  body.fill(0x80);
+  body.set(header, 0);
+  return {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      "content-length": String(totalBytes),
+    },
+    body,
+  };
+}
+
 export function activate(ctx) {
-  const { defineAsyncComponent, defineComponent, h, ref, reactive } = ctx.vue;
+  const { defineAsyncComponent, defineComponent, h, ref, reactive, watch } = ctx.vue;
 
   const state = reactive({
     enabled: DEFAULT_SETTINGS.enabled,
@@ -77,12 +186,8 @@ export function activate(ctx) {
     remoteState: "stopped",
   });
 
-  const popoverOpen = ref(false);
-  const popoverPos = reactive({ left: null, right: 28, bottom: 92 });
-  const isDraggingVolume = ref(false);
-  let lastNonZeroSpeakerVolume = state.speakerVolume > 0 ? state.speakerVolume : 35;
-
-  let lastTrackKey = "";
+  let silentOrigin = "";
+  let silentForTrackKey = "";
   let lastTrackUrl = "";
   let lastTrackSnapshot = null;
   let lastPushedKey = "";
@@ -90,13 +195,17 @@ export function activate(ctx) {
   let myTrackSeq = -1;
   let ownsSpeaker = false;
 
+  let isSyncingVolumeToHost = false;
+  let lastHostVolumeSet = -1;
+  let isReloadingLocalTrack = false;
+  let skipNextTransformPushKey = "";
+  let pendingReloadSeekSec = 0;
+  let pendingReloadPause = false;
+  let reloadRestoreTimer = null;
+
   let lastVolumeSendAt = 0;
   let pendingVolumeTimer = null;
   let pendingVolumeValue = null;
-  let lastRegisteredVolumeIcon = "";
-  let lastPointerDown = null;
-  let popoverOpenedAt = 0;
-  let mountedPopoverDispose = null;
 
   function clearPendingVolumeTimer() {
     if (pendingVolumeTimer) {
@@ -106,11 +215,81 @@ export function activate(ctx) {
     pendingVolumeValue = null;
   }
 
-  function updateVolumeIconIfNeeded() {
-    const nextIcon = volumeIconFor(state.speakerVolume);
-    if (nextIcon === lastRegisteredVolumeIcon) return;
-    lastRegisteredVolumeIcon = nextIcon;
-    registerVolumeButton(nextIcon);
+  function clearReloadRestoreTimer() {
+    if (reloadRestoreTimer) {
+      clearTimeout(reloadRestoreTimer);
+      reloadRestoreTimer = null;
+    }
+  }
+
+  function isCurrentLocalAudioSilent() {
+    if (!silentOrigin) return false;
+    const curTrack = ctx.player.currentTrack?.value;
+    if (!curTrack) return true; // nothing playing -> safe to show speaker volume on native slider
+    const key = trackKey(curTrack);
+    return Boolean(key && silentForTrackKey === key);
+  }
+
+  function setHostVolumeSafe(vol) {
+    const v = clampVolume(vol);
+    isSyncingVolumeToHost = true;
+    lastHostVolumeSet = v;
+    try {
+      ctx.player.setVolume(v);
+    } catch (_) {}
+    setTimeout(() => {
+      isSyncingVolumeToHost = false;
+    }, 150);
+  }
+
+  function mutePcWhileFallback() {
+    try {
+      const curVol = Number(ctx.player.volume?.value ?? 100);
+      if (state.savedPcVolume === null && curVol > 0) {
+        state.savedPcVolume = curVol;
+      }
+      setHostVolumeSafe(0);
+    } catch (_) {}
+  }
+
+  function restorePcVolume() {
+    try {
+      const target = state.savedPcVolume !== null ? state.savedPcVolume : 80;
+      setHostVolumeSafe(target);
+      state.savedPcVolume = null;
+    } catch (_) {}
+  }
+
+  async function ensureSilentServer() {
+    if (silentOrigin) return silentOrigin;
+    if (typeof ctx.webServer?.listen !== "function") {
+      return "";
+    }
+    try {
+      const result = await ctx.webServer.listen(async (request) => {
+        if (request.path === "/silent.wav") {
+          const rangeHeader =
+            request.headers?.range ||
+            request.headers?.Range ||
+            "";
+          const d = Number(request.query?.d || 240);
+          return buildSilentWavResponse(request.method, d, rangeHeader);
+        }
+        return { status: 404, body: "not found" };
+      });
+      if (result && result.ok && result.origin) {
+        silentOrigin = String(result.origin).replace(/\/+$/, "");
+        return silentOrigin;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function makeSilentUrl(track) {
+    if (!silentOrigin) return "";
+    const dur = Math.max(10, extractDurationSec(track, ctx.player.duration?.value) || 240);
+    const key = encodeURIComponent(trackKey(track) || "track");
+    return `${silentOrigin}/silent.wav?d=${dur}&k=${key}&t=${Date.now()}`;
   }
 
   async function saveSettings() {
@@ -145,15 +324,15 @@ export function activate(ctx) {
     if (data.status) {
       state.remoteState = String(data.status.state || "stopped");
       state.remoteTitle = String(data.status.track?.title || "");
-      if (
-        typeof data.status.volume === "number" &&
-        !isDraggingVolume.value &&
-        pendingVolumeTimer === null
-      ) {
+      const volumeIdle = pendingVolumeTimer === null && Date.now() - lastVolumeSendAt > 450;
+      if (typeof data.status.volume === "number" && volumeIdle) {
         const synced = clampVolume(data.status.volume);
         state.speakerVolume = synced;
-        if (synced > 0) lastNonZeroSpeakerVolume = synced;
-        updateVolumeIconIfNeeded();
+        if (state.enabled && isCurrentLocalAudioSilent() && !isReloadingLocalTrack) {
+          if (clampVolume(ctx.player.volume?.value) !== synced) {
+            setHostVolumeSafe(synced);
+          }
+        }
       }
       if (
         ownsSpeaker &&
@@ -183,6 +362,9 @@ export function activate(ctx) {
   async function pushToSpeaker(track, url, seekSec = 0) {
     if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
       ctx.toast.warning("小雅音箱仅支持播放 HTTP/HTTPS 在线音频流");
+      return false;
+    }
+    if (silentOrigin && url.startsWith(silentOrigin)) {
       return false;
     }
     const key = trackKey(track);
@@ -215,8 +397,11 @@ export function activate(ctx) {
         ownsSpeaker = true;
       }
       if (seekSec >= 2) {
+        const pushedSeq = myTrackSeq;
         setTimeout(() => {
-          requestSpeaker("/api/control", "POST", { action: "seek", value: seekSec }).catch(() => {});
+          if (ownsSpeaker && myTrackSeq === pushedSeq) {
+            requestSpeaker("/api/control", "POST", { action: "seek", value: seekSec }).catch(() => {});
+          }
         }, 900);
       }
       return true;
@@ -261,8 +446,6 @@ export function activate(ctx) {
   function applySpeakerVolume(nextVol, { immediate = false, persist = false } = {}) {
     const v = clampVolume(nextVol);
     state.speakerVolume = v;
-    if (v > 0) lastNonZeroSpeakerVolume = v;
-    updateVolumeIconIfNeeded();
 
     const dispatch = async (targetVal) => {
       lastVolumeSendAt = Date.now();
@@ -280,7 +463,7 @@ export function activate(ctx) {
 
     pendingVolumeValue = v;
     const elapsed = Date.now() - lastVolumeSendAt;
-    if (elapsed >= 70 && !pendingVolumeTimer) {
+    if (elapsed >= 60 && !pendingVolumeTimer) {
       pendingVolumeValue = null;
       void dispatch(v);
       return;
@@ -293,91 +476,44 @@ export function activate(ctx) {
         if (toSend !== null) {
           void dispatch(toSend);
         }
-      }, Math.max(20, 70 - elapsed));
+      }, Math.max(20, 60 - elapsed));
     }
   }
 
-  function toggleSpeakerMute() {
-    if (state.speakerVolume > 0) {
-      lastNonZeroSpeakerVolume = state.speakerVolume;
-      applySpeakerVolume(0, { immediate: true, persist: true });
-    } else {
-      const restore = lastNonZeroSpeakerVolume > 0 ? lastNonZeroSpeakerVolume : 35;
-      applySpeakerVolume(restore, { immediate: true, persist: true });
+  async function reloadLocalTrack(track, seekSec, shouldPause, forSilentMode) {
+    if (!track || typeof ctx.player.playTrack !== "function") return false;
+    clearReloadRestoreTimer();
+    isReloadingLocalTrack = true;
+    pendingReloadSeekSec = Math.max(0, Number(seekSec) || 0);
+    pendingReloadPause = Boolean(shouldPause);
+    if (forSilentMode) {
+      skipNextTransformPushKey = trackKey(track);
+      silentForTrackKey = "";
     }
-  }
-
-  function mutePcForSpeaker() {
     try {
-      const curVol = Number(ctx.player.volume?.value ?? 100);
-      if (state.savedPcVolume === null && curVol > 0) {
-        state.savedPcVolume = curVol;
+      if (typeof ctx.player.stop === "function") {
+        await ctx.player.stop();
+        await new Promise((r) => setTimeout(r, 90));
       }
-      ctx.player.setVolume(0);
-    } catch (_) {}
-  }
-
-  function restorePcVolume() {
-    try {
-      const target = state.savedPcVolume !== null ? state.savedPcVolume : 80;
-      ctx.player.setVolume(target);
-      state.savedPcVolume = null;
-    } catch (_) {}
-  }
-
-  function closePopover() {
-    popoverOpen.value = false;
-    isDraggingVolume.value = false;
-  }
-
-  function updatePopoverPosition() {
-    const popoverWidth = 256;
-    let rect = null;
-    if (lastPointerDown && Date.now() - lastPointerDown.time < 500 && lastPointerDown.rect) {
-      rect = lastPointerDown.rect;
+      await ctx.player.playTrack(track);
+    } catch (_) {
+      isReloadingLocalTrack = false;
+      skipNextTransformPushKey = "";
+      return false;
     }
-    if (!rect) {
-      const btn = document.querySelector(
-        'button[aria-label*="小雅音量"], button[title*="小雅音量"], [data-playerbar-id*="xiaoya-volume"]',
-      );
-      if (btn && typeof btn.getBoundingClientRect === "function") {
-        rect = btn.getBoundingClientRect();
+
+    // Fallback safety timer in case EchoMusic didn't re-run transform for the track
+    reloadRestoreTimer = setTimeout(() => {
+      const targetKey = trackKey(track);
+      if (forSilentMode && state.enabled && silentForTrackKey !== targetKey) {
+        // Keep PC safely muted so user never gets double audio
+        setHostVolumeSafe(0);
+        ctx.toast.info("切到下一首后，默认音量条将自动控制小雅音量");
       }
-    }
-    if (rect && rect.width > 0 && rect.height > 0) {
-      const centerX = rect.left + rect.width / 2;
-      const clampedLeft = Math.max(
-        12,
-        Math.min(window.innerWidth - popoverWidth - 12, Math.round(centerX - popoverWidth / 2)),
-      );
-      const bottom = Math.max(
-        76,
-        Math.min(window.innerHeight - 150, Math.round(window.innerHeight - rect.top + 12)),
-      );
-      popoverPos.left = clampedLeft;
-      popoverPos.right = null;
-      popoverPos.bottom = bottom;
-    } else {
-      popoverPos.left = null;
-      popoverPos.right = 28;
-      popoverPos.bottom = 92;
-    }
-  }
-
-  function toggleVolumePopover() {
-    if (!state.enabled) {
-      closePopover();
-      return;
-    }
-    if (popoverOpen.value) {
-      closePopover();
-      return;
-    }
-    updatePopoverPosition();
-    popoverOpenedAt = Date.now();
-    popoverOpen.value = true;
-    // Refresh live speaker volume in case it was changed via voice / phone / hardware keys.
-    void testConnection(false);
+      isReloadingLocalTrack = false;
+      skipNextTransformPushKey = "";
+    }, 1800);
+    return true;
   }
 
   async function setEnabled(next) {
@@ -389,77 +525,177 @@ export function activate(ctx) {
         ctx.toast.error("无法连接小雅音箱：" + (state.lastError || state.baseUrl));
         return;
       }
-      state.enabled = true;
-      mutePcForSpeaker();
-      await saveSettings();
-      ctx.toast.success("已切换至小雅 Home 音箱播放");
+      const curVol = clampVolume(ctx.player.volume?.value ?? 80);
+      if (state.savedPcVolume === null && curVol > 0) {
+        state.savedPcVolume = curVol;
+      }
       const curTrack = ctx.player.currentTrack?.value || lastTrackSnapshot;
       const curPos = Number(ctx.player.currentTime?.value || 0);
-      if (lastTrackUrl && curTrack) {
+      const wasPlaying = Boolean(ctx.player.isPlaying?.value);
+
+      // Start local silent WAV server BEFORE flipping enabled so transform can swap immediately
+      const origin = await ensureSilentServer();
+      state.enabled = true;
+      silentForTrackKey = "";
+      await saveSettings();
+
+      if (curTrack && lastTrackUrl) {
+        // Keep PC muted during the brief swap from real URL -> silent WAV
+        setHostVolumeSafe(0);
         await pushToSpeaker(curTrack, lastTrackUrl, curPos);
-        if (!ctx.player.isPlaying?.value) {
+        if (!wasPlaying) {
           await sendControl("pause");
+        }
+        if (origin) {
+          ctx.toast.success("已切换至小雅 Home 音箱 · 原生音量条已接管音箱音量");
+          await reloadLocalTrack(curTrack, curPos, !wasPlaying, true);
+        } else {
+          ctx.toast.warning("当前 EchoMusic 版本不支持静音流，已自动静音电脑");
+        }
+      } else {
+        // Nothing playing locally -> safe to show speaker volume right away!
+        if (origin) {
+          setHostVolumeSafe(state.speakerVolume);
+          ctx.toast.success("已切换至小雅 Home 音箱 · 原生音量条已接管音箱音量");
+        } else {
+          setHostVolumeSafe(0);
+          ctx.toast.warning("当前 EchoMusic 版本不支持静音流，已自动静音电脑");
         }
       }
     } else {
-      closePopover();
+      clearReloadRestoreTimer();
+      isReloadingLocalTrack = false;
+      skipNextTransformPushKey = "";
+      const curTrack = ctx.player.currentTrack?.value || lastTrackSnapshot;
+      const curPos = Number(ctx.player.currentTime?.value || 0);
+      const wasPlaying = Boolean(ctx.player.isPlaying?.value);
+      const hadSilentTrack = Boolean(silentForTrackKey);
+
       state.enabled = false;
+      silentForTrackKey = "";
       await sendControl("stop");
       restorePcVolume();
       await saveSettings();
+
+      if (hadSilentTrack && curTrack) {
+        await reloadLocalTrack(curTrack, curPos, !wasPlaying, false);
+      }
       ctx.toast.info("已切回电脑扬声器播放");
     }
   }
 
-  // Restore persisted settings
-  ctx.storage.get(STORAGE_KEY).then(async (saved) => {
-    if (saved && typeof saved === "object") {
-      if (typeof saved.baseUrl === "string") state.baseUrl = normalizeBaseUrl(saved.baseUrl);
-      if (typeof saved.speakerVolume === "number") {
-        const v = clampVolume(saved.speakerVolume);
-        state.speakerVolume = v;
-        if (v > 0) lastNonZeroSpeakerVolume = v;
-        updateVolumeIconIfNeeded();
-      }
-      if (typeof saved.savedPcVolume === "number") state.savedPcVolume = saved.savedPcVolume;
-      if (saved.enabled === true) {
-        const ok = await testConnection(false);
-        if (ok) {
-          state.enabled = true;
-          mutePcForSpeaker();
+  // Watch EchoMusic's NATIVE volume slider so it directly controls Xiaoya speaker volume
+  watch(
+    () => ctx.player.volume?.value,
+    (newVal) => {
+      if (!state.enabled) return;
+      if (isSyncingVolumeToHost || isReloadingLocalTrack) return;
+      const v = clampVolume(newVal);
+      if (v === lastHostVolumeSet && v === state.speakerVolume) return;
+      // Never mirror volume changes if local real audio is playing (fallback mute guard)
+      if (!isCurrentLocalAudioSilent()) return;
+      lastHostVolumeSet = v;
+      applySpeakerVolume(v, { immediate: false, persist: true });
+    },
+  );
+
+  // Restore persisted settings & start silent server
+  void ensureSilentServer().then(() => {
+    ctx.storage.get(STORAGE_KEY).then(async (saved) => {
+      if (saved && typeof saved === "object") {
+        if (typeof saved.baseUrl === "string") state.baseUrl = normalizeBaseUrl(saved.baseUrl);
+        if (typeof saved.speakerVolume === "number") {
+          state.speakerVolume = clampVolume(saved.speakerVolume);
+        }
+        if (typeof saved.savedPcVolume === "number") {
+          state.savedPcVolume = clampVolume(saved.savedPcVolume);
+        }
+        if (saved.enabled === true) {
+          const ok = await testConnection(false);
+          if (ok) {
+            state.enabled = true;
+            if (silentOrigin && !ctx.player.isPlaying?.value) {
+              setHostVolumeSafe(state.speakerVolume);
+            } else if (!silentOrigin) {
+              mutePcWhileFallback();
+            }
+          }
         }
       }
-    }
+    });
   });
 
-  // Capture resolved audio URL from EchoMusic (catalog / cloud / fallback)
+  // Intercept audio source: push real URL to Xiaoya & return local silent WAV so native volume slider controls Xiaoya!
   ctx.player.audioSource.register({
     id: "xiaoya-speaker-tap",
     order: 900,
-    transformStages: ["catalog", "cloud"],
     match() {
       return true;
     },
     async transform({ track, source }) {
       const url = String(source?.url || "");
-      if (url) {
-        lastTrackUrl = url;
-        lastTrackKey = trackKey(track);
-        lastTrackSnapshot = track;
-        if (state.enabled) {
-          mutePcForSpeaker();
-          void pushToSpeaker(track, url, 0);
-        }
+      if (!url) return null;
+      // Ignore our own silent WAV URL
+      if (silentOrigin && url.startsWith(silentOrigin)) {
+        return null;
       }
-      // Never alter EchoMusic's own source so lyrics/timeline/queue stay 100% intact
+      if (!/^https?:\/\//i.test(url)) {
+        return null;
+      }
+
+      const key = trackKey(track);
+      lastTrackUrl = url;
+      lastTrackSnapshot = track;
+
+      if (!state.enabled) {
+        return null;
+      }
+
+      const skipPush = Boolean(skipNextTransformPushKey && skipNextTransformPushKey === key);
+      if (skipPush) {
+        skipNextTransformPushKey = "";
+      } else {
+        void pushToSpeaker(track, url, 0);
+      }
+
+      const origin = await ensureSilentServer();
+      if (origin) {
+        silentForTrackKey = key;
+        const silentUrl = makeSilentUrl(track);
+        // After real -> silent swap settles, show Xiaoya's volume on EchoMusic's native slider
+        const targetSeek = isReloadingLocalTrack ? pendingReloadSeekSec : 0;
+        const targetPause = isReloadingLocalTrack ? pendingReloadPause : false;
+        setTimeout(() => {
+          if (!state.enabled || silentForTrackKey !== key) return;
+          if (targetSeek >= 1) {
+            try {
+              ctx.player.seek(targetSeek);
+            } catch (_) {}
+          }
+          if (targetPause && ctx.player.isPlaying?.value) {
+            try {
+              ctx.player.toggle();
+            } catch (_) {}
+          }
+          setHostVolumeSafe(state.speakerVolume);
+          clearReloadRestoreTimer();
+          isReloadingLocalTrack = false;
+        }, 220);
+        return silentUrl;
+      }
+
+      // Fallback if webServer is unavailable on older EchoMusic versions
+      mutePcWhileFallback();
       return null;
     },
   });
 
   // Mirror transport events to Xiaoya speaker when enabled
   ctx.events.onPlay((payload) => {
-    if (!state.enabled) return;
-    mutePcForSpeaker();
+    if (!state.enabled || isReloadingLocalTrack) return;
+    if (!isCurrentLocalAudioSilent()) {
+      setHostVolumeSafe(0);
+    }
     const key = trackKey(payload?.track);
     if (ownsSpeaker && key && key === lastPushedKey) {
       void sendControl("resume", undefined, { requireOwner: true }).then((ok) => {
@@ -473,24 +709,24 @@ export function activate(ctx) {
   });
 
   ctx.events.onPause(() => {
-    if (!state.enabled || !ownsSpeaker) return;
+    if (!state.enabled || !ownsSpeaker || isReloadingLocalTrack) return;
     void sendControl("pause", undefined, { requireOwner: true });
   });
 
   ctx.events.onSeek((payload) => {
-    if (!state.enabled || !ownsSpeaker) return;
+    if (!state.enabled || !ownsSpeaker || isReloadingLocalTrack) return;
     const sec = Number(payload?.currentTime || 0);
     if (Number.isFinite(sec) && sec >= 0) {
       void sendControl("seek", sec, { requireOwner: true });
     }
   });
 
-  // Register playerbar quick-toggle button (native EchoMusic layout)
+  // Single native-looking playerbar toggle button (no duplicate volume icon!)
   ctx.ui.playerbar.register({
     id: "toggle-xiaoya-speaker",
     title: "小雅音箱",
     icon: "tabler:device-speaker",
-    tooltip: "一键切换 电脑扬声器 / 小雅 Home 音箱",
+    tooltip: "一键切换 电脑扬声器 / 小雅 Home 音箱（原生音量条自动对应当前设备）",
     defaultPlacement: "right",
     order: 50,
     badge: () => (state.enabled ? "雅" : null),
@@ -500,276 +736,6 @@ export function activate(ctx) {
       await setEnabled(!state.enabled);
     },
   });
-
-  // Register quick playerbar speaker volume control next to the toggle button
-  function registerVolumeButton(iconName) {
-    ctx.ui.playerbar.register({
-      id: "xiaoya-volume",
-      title: "小雅音量",
-      icon: iconName,
-      tooltip: "快速调节小雅 Home 音箱音量（点击打开滑块）",
-      defaultPlacement: "right",
-      order: 51,
-      badge: () => (state.enabled ? (state.speakerVolume <= 0 ? "静音" : `${state.speakerVolume}%`) : null),
-      badgeTitle: "小雅音量百分比",
-      badgeDefaultVisible: true,
-      visible: () => state.enabled,
-      onClick: () => {
-        toggleVolumePopover();
-      },
-    });
-  }
-  lastRegisteredVolumeIcon = volumeIconFor(state.speakerVolume);
-  registerVolumeButton(lastRegisteredVolumeIcon);
-
-  // Inject styles for floating volume popover (theme-adaptive)
-  ctx.css.inject(
-    `
-    .xiaoya-vol-popover {
-      position: fixed;
-      width: 256px;
-      padding: 12px 14px;
-      border-radius: 14px;
-      background: var(--color-elevated, var(--color-bg-elevated, rgba(30, 32, 36, 0.94)));
-      color: var(--color-text-main, var(--color-text, #f3f4f6));
-      border: 1px solid rgba(128, 128, 128, 0.24);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-      z-index: 9999;
-      user-select: none;
-      display: grid;
-      gap: 10px;
-      font-size: 13px;
-    }
-    .xiaoya-vol-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .xiaoya-vol-title {
-      font-weight: 600;
-      font-size: 13px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .xiaoya-vol-pct {
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      color: var(--color-primary, #1ed760);
-      font-size: 13px;
-    }
-    .xiaoya-vol-slider-wrap {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 2px 0;
-    }
-    .xiaoya-vol-range {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 100%;
-      height: 6px;
-      border-radius: 999px;
-      outline: none;
-      cursor: pointer;
-    }
-    .xiaoya-vol-range::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      appearance: none;
-      width: 14px;
-      height: 14px;
-      border-radius: 50%;
-      background: #ffffff;
-      border: 2px solid var(--color-primary, #1ed760);
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
-      cursor: pointer;
-      transition: transform 0.12s ease;
-    }
-    .xiaoya-vol-range::-webkit-slider-thumb:hover {
-      transform: scale(1.12);
-    }
-    .xiaoya-vol-actions {
-      display: grid;
-      grid-template-columns: 1fr 1.2fr 1fr;
-      gap: 6px;
-    }
-    .xiaoya-vol-btn {
-      height: 28px;
-      border-radius: 8px;
-      border: 1px solid rgba(128, 128, 128, 0.24);
-      background: rgba(128, 128, 128, 0.12);
-      color: inherit;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.12s ease, border-color 0.12s ease;
-    }
-    .xiaoya-vol-btn:hover {
-      background: rgba(128, 128, 128, 0.24);
-      border-color: rgba(128, 128, 128, 0.42);
-    }
-    .xiaoya-vol-btn.is-active {
-      color: var(--color-primary, #1ed760);
-      border-color: var(--color-primary, #1ed760);
-    }
-    .xiaoya-vol-hint {
-      font-size: 11px;
-      opacity: 0.68;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-    }
-    .xiaoya-vol-hint-text {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    `,
-    { id: "xiaoya-volume-popover-style" },
-  );
-
-  // Floating quick volume popover mounted at document body so playerbar clipping never affects it
-  const VolumePopover = defineComponent({
-    setup() {
-      const onWheel = (e) => {
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? 2 : -2;
-        applySpeakerVolume(state.speakerVolume + delta, { immediate: false, persist: true });
-      };
-
-      return () => {
-        if (!popoverOpen.value || !state.enabled) return null;
-        const pct = clampVolume(state.speakerVolume);
-        const posStyle =
-          popoverPos.left !== null
-            ? `left:${popoverPos.left}px;bottom:${popoverPos.bottom}px;`
-            : `right:${popoverPos.right}px;bottom:${popoverPos.bottom}px;`;
-        const trackBg = `background:linear-gradient(to right, var(--color-primary, #1ed760) 0%, var(--color-primary, #1ed760) ${pct}%, rgba(128,128,128,0.28) ${pct}%, rgba(128,128,128,0.28) 100%);`;
-
-        return h(
-          "div",
-          {
-            id: "xiaoya-volume-popover-root",
-            class: "xiaoya-vol-popover no-drag",
-            style: posStyle,
-            onWheel,
-            onPointerdown: (e) => e.stopPropagation(),
-            onClick: (e) => e.stopPropagation(),
-          },
-          [
-            h("div", { class: "xiaoya-vol-header" }, [
-              h("span", { class: "xiaoya-vol-title" }, "小雅 Home 音量"),
-              h("span", { class: "xiaoya-vol-pct" }, pct <= 0 ? "静音" : `${pct}%`),
-            ]),
-            h("div", { class: "xiaoya-vol-slider-wrap" }, [
-              h("input", {
-                type: "range",
-                class: "xiaoya-vol-range",
-                min: 0,
-                max: 100,
-                step: 1,
-                value: pct,
-                style: trackBg,
-                onPointerdown: () => {
-                  isDraggingVolume.value = true;
-                },
-                onPointerup: () => {
-                  isDraggingVolume.value = false;
-                },
-                onPointercancel: () => {
-                  isDraggingVolume.value = false;
-                },
-                onInput: (e) => {
-                  isDraggingVolume.value = true;
-                  applySpeakerVolume(e.target.value, { immediate: false, persist: false });
-                },
-                onChange: (e) => {
-                  isDraggingVolume.value = false;
-                  applySpeakerVolume(e.target.value, { immediate: true, persist: true });
-                },
-              }),
-            ]),
-            h("div", { class: "xiaoya-vol-actions" }, [
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "xiaoya-vol-btn",
-                  onClick: () => applySpeakerVolume(pct - 5, { immediate: true, persist: true }),
-                },
-                "-5%",
-              ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "xiaoya-vol-btn" + (pct <= 0 ? " is-active" : ""),
-                  onClick: () => toggleSpeakerMute(),
-                },
-                pct <= 0 ? "恢复音量" : "静音",
-              ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  class: "xiaoya-vol-btn",
-                  onClick: () => applySpeakerVolume(pct + 5, { immediate: true, persist: true }),
-                },
-                "+5%",
-              ),
-            ]),
-            h("div", { class: "xiaoya-vol-hint" }, [
-              h(
-                "span",
-                { class: "xiaoya-vol-hint-text" },
-                state.connected ? "支持滚轮微调 · 电脑已自动静音" : "未连接：" + (state.lastError || "请检查网络"),
-              ),
-            ]),
-          ],
-        );
-      };
-    },
-  });
-
-  if (typeof ctx.ui.mount === "function") {
-    mountedPopoverDispose = ctx.ui.mount("body", VolumePopover, {
-      id: "xiaoya-volume-popover",
-      position: "append",
-    });
-  }
-
-  const onDocumentPointerDown = (e) => {
-    const btn = e.target?.closest?.("button");
-    if (btn && typeof btn.getBoundingClientRect === "function") {
-      lastPointerDown = {
-        time: Date.now(),
-        rect: btn.getBoundingClientRect(),
-      };
-    }
-    if (!popoverOpen.value) return;
-    if (Date.now() - popoverOpenedAt < 180) return;
-    const root = document.getElementById("xiaoya-volume-popover-root");
-    if (root && root.contains(e.target)) return;
-    closePopover();
-  };
-
-  const onDocumentKeyDown = (e) => {
-    if (e.key === "Escape" && popoverOpen.value) {
-      closePopover();
-    }
-  };
-
-  const onWindowResize = () => {
-    if (popoverOpen.value) updatePopoverPosition();
-  };
-
-  document.addEventListener("pointerdown", onDocumentPointerDown, true);
-  document.addEventListener("keydown", onDocumentKeyDown, true);
-  window.addEventListener("resize", onWindowResize);
 
   // Shared Vue control panel for both Settings & Sidebar Page
   const Button = defineAsyncComponent(ctx.ui.components.Button);
@@ -793,13 +759,19 @@ export function activate(ctx) {
       };
 
       const onVolumeChange = (e) => {
-        isDraggingVolume.value = true;
-        applySpeakerVolume(e.target.value, { immediate: false, persist: false });
+        const v = clampVolume(e.target.value);
+        applySpeakerVolume(v, { immediate: false, persist: false });
+        if (state.enabled && isCurrentLocalAudioSilent()) {
+          setHostVolumeSafe(v);
+        }
       };
 
       const onVolumeCommit = (e) => {
-        isDraggingVolume.value = false;
-        applySpeakerVolume(e.target.value, { immediate: true, persist: true });
+        const v = clampVolume(e.target.value);
+        applySpeakerVolume(v, { immediate: true, persist: true });
+        if (state.enabled && isCurrentLocalAudioSilent()) {
+          setHostVolumeSafe(v);
+        }
       };
 
       return () =>
@@ -818,9 +790,9 @@ export function activate(ctx) {
                   { style: "font-size:12px;opacity:.7;margin-top:2px;" },
                   state.enabled
                     ? state.connected
-                      ? "已连接 · 电脑已自动静音，可点播放栏音量图标快调"
+                      ? "已连接 · 原生音量条直接控制小雅音量，本机静音流输出"
                       : "未连接：" + (state.lastError || "请检查网络")
-                    : "当前使用电脑扬声器播放",
+                    : "当前使用电脑扬声器播放，原生音量条控制本机音量",
                 ),
               ]),
               h(Switch, {
@@ -843,7 +815,7 @@ export function activate(ctx) {
                 h("input", {
                   type: "text",
                   value: urlDraft.value,
-                  placeholder: DEFAULT_SETTINGS.baseUrl,
+                  placeholder: "http://192.168.1.100:8080",
                   onInput: (e) => {
                     urlDraft.value = e.target.value;
                   },
@@ -890,14 +862,6 @@ export function activate(ctx) {
                   Button,
                   {
                     size: "xs",
-                    onClick: () => toggleSpeakerMute(),
-                  },
-                  { default: () => (state.speakerVolume <= 0 ? "恢复音量" : "静音音箱") },
-                ),
-                h(
-                  Button,
-                  {
-                    size: "xs",
                     onClick: () => sendControl(state.remoteState === "playing" ? "pause" : "resume"),
                   },
                   { default: () => (state.remoteState === "playing" ? "暂停音箱" : "继续音箱") },
@@ -927,18 +891,14 @@ export function activate(ctx) {
     sidebar: true,
   });
 
-  // Restore PC volume and clean up DOM listeners/mounts on deactivate
+  // Restore PC volume and close local silent WAV server on deactivate
   ctx.dispose(() => {
     clearPendingVolumeTimer();
-    closePopover();
-    document.removeEventListener("pointerdown", onDocumentPointerDown, true);
-    document.removeEventListener("keydown", onDocumentKeyDown, true);
-    window.removeEventListener("resize", onWindowResize);
-    if (typeof mountedPopoverDispose === "function") {
+    clearReloadRestoreTimer();
+    if (typeof ctx.webServer?.close === "function") {
       try {
-        mountedPopoverDispose();
+        void ctx.webServer.close();
       } catch (_) {}
-      mountedPopoverDispose = null;
     }
     if (state.enabled) {
       void sendControl("stop");

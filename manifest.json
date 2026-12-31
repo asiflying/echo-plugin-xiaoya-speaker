@@ -1,8 +1,8 @@
 {
   "id": "xiaoya-speaker",
   "name": "小雅 Home 音箱输出",
-  "version": "1.0.0",
-  "description": "将 EchoMusic 播放的音乐实时推送到局域网内的小雅 Home 音箱（xiaoya-web），支持播放栏一键切换 PC / 小雅音箱、进度同步与独立音量控制。",
+  "version": "1.1.0",
+  "description": "将 EchoMusic 播放的音乐实时推送到局域网内的小雅 Home 音箱（xiaoya-web），支持播放栏一键切换 PC / 小雅音箱、播放栏快捷调节音箱音量与进度同步。",
   "author": "Custom",
   "icon": "icon.svg",
   "main": "index.js",

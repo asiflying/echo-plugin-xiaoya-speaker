@@ -51,6 +51,18 @@ function extractDurationSec(track, fallbackSec) {
   return raw > 10000 ? Math.round(raw / 1000) : Math.round(raw);
 }
 
+function volumeIconFor(vol) {
+  if (vol <= 0) return "tabler:volume-off";
+  if (vol < 50) return "tabler:volume-2";
+  return "tabler:volume";
+}
+
+function clampVolume(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
 export function activate(ctx) {
   const { defineAsyncComponent, defineComponent, h, ref, reactive } = ctx.vue;
 
@@ -65,6 +77,11 @@ export function activate(ctx) {
     remoteState: "stopped",
   });
 
+  const popoverOpen = ref(false);
+  const popoverPos = reactive({ left: null, right: 28, bottom: 92 });
+  const isDraggingVolume = ref(false);
+  let lastNonZeroSpeakerVolume = state.speakerVolume > 0 ? state.speakerVolume : 35;
+
   let lastTrackKey = "";
   let lastTrackUrl = "";
   let lastTrackSnapshot = null;
@@ -72,6 +89,29 @@ export function activate(ctx) {
   let lastPushTime = 0;
   let myTrackSeq = -1;
   let ownsSpeaker = false;
+
+  let lastVolumeSendAt = 0;
+  let pendingVolumeTimer = null;
+  let pendingVolumeValue = null;
+  let lastRegisteredVolumeIcon = "";
+  let lastPointerDown = null;
+  let popoverOpenedAt = 0;
+  let mountedPopoverDispose = null;
+
+  function clearPendingVolumeTimer() {
+    if (pendingVolumeTimer) {
+      clearTimeout(pendingVolumeTimer);
+      pendingVolumeTimer = null;
+    }
+    pendingVolumeValue = null;
+  }
+
+  function updateVolumeIconIfNeeded() {
+    const nextIcon = volumeIconFor(state.speakerVolume);
+    if (nextIcon === lastRegisteredVolumeIcon) return;
+    lastRegisteredVolumeIcon = nextIcon;
+    registerVolumeButton(nextIcon);
+  }
 
   async function saveSettings() {
     await ctx.storage.set(STORAGE_KEY, {
@@ -105,10 +145,22 @@ export function activate(ctx) {
     if (data.status) {
       state.remoteState = String(data.status.state || "stopped");
       state.remoteTitle = String(data.status.track?.title || "");
-      if (typeof data.status.volume === "number") {
-        state.speakerVolume = Math.max(0, Math.min(100, Math.round(data.status.volume)));
+      if (
+        typeof data.status.volume === "number" &&
+        !isDraggingVolume.value &&
+        pendingVolumeTimer === null
+      ) {
+        const synced = clampVolume(data.status.volume);
+        state.speakerVolume = synced;
+        if (synced > 0) lastNonZeroSpeakerVolume = synced;
+        updateVolumeIconIfNeeded();
       }
-      if (ownsSpeaker && myTrackSeq > 0 && typeof data.status.trackSeq === "number" && data.status.trackSeq !== myTrackSeq) {
+      if (
+        ownsSpeaker &&
+        myTrackSeq > 0 &&
+        typeof data.status.trackSeq === "number" &&
+        data.status.trackSeq !== myTrackSeq
+      ) {
         ownsSpeaker = false;
       }
     }
@@ -180,7 +232,13 @@ export function activate(ctx) {
     if (requireOwner) {
       try {
         const st = await requestSpeaker("/api/status", "GET", undefined, 3000);
-        if (!ownsSpeaker || (myTrackSeq > 0 && st?.status?.trackSeq !== myTrackSeq)) {
+        const remoteState = String(st?.status?.state || "stopped");
+        if (
+          !ownsSpeaker ||
+          remoteState === "stopped" ||
+          remoteState === "error" ||
+          (myTrackSeq > 0 && st?.status?.trackSeq !== myTrackSeq)
+        ) {
           ownsSpeaker = false;
           return false;
         }
@@ -200,6 +258,55 @@ export function activate(ctx) {
     }
   }
 
+  function applySpeakerVolume(nextVol, { immediate = false, persist = false } = {}) {
+    const v = clampVolume(nextVol);
+    state.speakerVolume = v;
+    if (v > 0) lastNonZeroSpeakerVolume = v;
+    updateVolumeIconIfNeeded();
+
+    const dispatch = async (targetVal) => {
+      lastVolumeSendAt = Date.now();
+      await sendControl("volume", targetVal);
+      if (persist) {
+        await saveSettings();
+      }
+    };
+
+    if (immediate) {
+      clearPendingVolumeTimer();
+      void dispatch(v);
+      return;
+    }
+
+    pendingVolumeValue = v;
+    const elapsed = Date.now() - lastVolumeSendAt;
+    if (elapsed >= 70 && !pendingVolumeTimer) {
+      pendingVolumeValue = null;
+      void dispatch(v);
+      return;
+    }
+    if (!pendingVolumeTimer) {
+      pendingVolumeTimer = setTimeout(() => {
+        const toSend = pendingVolumeValue;
+        pendingVolumeTimer = null;
+        pendingVolumeValue = null;
+        if (toSend !== null) {
+          void dispatch(toSend);
+        }
+      }, Math.max(20, 70 - elapsed));
+    }
+  }
+
+  function toggleSpeakerMute() {
+    if (state.speakerVolume > 0) {
+      lastNonZeroSpeakerVolume = state.speakerVolume;
+      applySpeakerVolume(0, { immediate: true, persist: true });
+    } else {
+      const restore = lastNonZeroSpeakerVolume > 0 ? lastNonZeroSpeakerVolume : 35;
+      applySpeakerVolume(restore, { immediate: true, persist: true });
+    }
+  }
+
   function mutePcForSpeaker() {
     try {
       const curVol = Number(ctx.player.volume?.value ?? 100);
@@ -216,6 +323,61 @@ export function activate(ctx) {
       ctx.player.setVolume(target);
       state.savedPcVolume = null;
     } catch (_) {}
+  }
+
+  function closePopover() {
+    popoverOpen.value = false;
+    isDraggingVolume.value = false;
+  }
+
+  function updatePopoverPosition() {
+    const popoverWidth = 256;
+    let rect = null;
+    if (lastPointerDown && Date.now() - lastPointerDown.time < 500 && lastPointerDown.rect) {
+      rect = lastPointerDown.rect;
+    }
+    if (!rect) {
+      const btn = document.querySelector(
+        'button[aria-label*="小雅音量"], button[title*="小雅音量"], [data-playerbar-id*="xiaoya-volume"]',
+      );
+      if (btn && typeof btn.getBoundingClientRect === "function") {
+        rect = btn.getBoundingClientRect();
+      }
+    }
+    if (rect && rect.width > 0 && rect.height > 0) {
+      const centerX = rect.left + rect.width / 2;
+      const clampedLeft = Math.max(
+        12,
+        Math.min(window.innerWidth - popoverWidth - 12, Math.round(centerX - popoverWidth / 2)),
+      );
+      const bottom = Math.max(
+        76,
+        Math.min(window.innerHeight - 150, Math.round(window.innerHeight - rect.top + 12)),
+      );
+      popoverPos.left = clampedLeft;
+      popoverPos.right = null;
+      popoverPos.bottom = bottom;
+    } else {
+      popoverPos.left = null;
+      popoverPos.right = 28;
+      popoverPos.bottom = 92;
+    }
+  }
+
+  function toggleVolumePopover() {
+    if (!state.enabled) {
+      closePopover();
+      return;
+    }
+    if (popoverOpen.value) {
+      closePopover();
+      return;
+    }
+    updatePopoverPosition();
+    popoverOpenedAt = Date.now();
+    popoverOpen.value = true;
+    // Refresh live speaker volume in case it was changed via voice / phone / hardware keys.
+    void testConnection(false);
   }
 
   async function setEnabled(next) {
@@ -240,6 +402,7 @@ export function activate(ctx) {
         }
       }
     } else {
+      closePopover();
       state.enabled = false;
       await sendControl("stop");
       restorePcVolume();
@@ -252,7 +415,12 @@ export function activate(ctx) {
   ctx.storage.get(STORAGE_KEY).then(async (saved) => {
     if (saved && typeof saved === "object") {
       if (typeof saved.baseUrl === "string") state.baseUrl = normalizeBaseUrl(saved.baseUrl);
-      if (typeof saved.speakerVolume === "number") state.speakerVolume = saved.speakerVolume;
+      if (typeof saved.speakerVolume === "number") {
+        const v = clampVolume(saved.speakerVolume);
+        state.speakerVolume = v;
+        if (v > 0) lastNonZeroSpeakerVolume = v;
+        updateVolumeIconIfNeeded();
+      }
       if (typeof saved.savedPcVolume === "number") state.savedPcVolume = saved.savedPcVolume;
       if (saved.enabled === true) {
         const ok = await testConnection(false);
@@ -333,6 +501,276 @@ export function activate(ctx) {
     },
   });
 
+  // Register quick playerbar speaker volume control next to the toggle button
+  function registerVolumeButton(iconName) {
+    ctx.ui.playerbar.register({
+      id: "xiaoya-volume",
+      title: "小雅音量",
+      icon: iconName,
+      tooltip: "快速调节小雅 Home 音箱音量（点击打开滑块）",
+      defaultPlacement: "right",
+      order: 51,
+      badge: () => (state.enabled ? (state.speakerVolume <= 0 ? "静音" : `${state.speakerVolume}%`) : null),
+      badgeTitle: "小雅音量百分比",
+      badgeDefaultVisible: true,
+      visible: () => state.enabled,
+      onClick: () => {
+        toggleVolumePopover();
+      },
+    });
+  }
+  lastRegisteredVolumeIcon = volumeIconFor(state.speakerVolume);
+  registerVolumeButton(lastRegisteredVolumeIcon);
+
+  // Inject styles for floating volume popover (theme-adaptive)
+  ctx.css.inject(
+    `
+    .xiaoya-vol-popover {
+      position: fixed;
+      width: 256px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--color-elevated, var(--color-bg-elevated, rgba(30, 32, 36, 0.94)));
+      color: var(--color-text-main, var(--color-text, #f3f4f6));
+      border: 1px solid rgba(128, 128, 128, 0.24);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      z-index: 9999;
+      user-select: none;
+      display: grid;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .xiaoya-vol-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .xiaoya-vol-title {
+      font-weight: 600;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .xiaoya-vol-pct {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--color-primary, #1ed760);
+      font-size: 13px;
+    }
+    .xiaoya-vol-slider-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 0;
+    }
+    .xiaoya-vol-range {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      outline: none;
+      cursor: pointer;
+    }
+    .xiaoya-vol-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 2px solid var(--color-primary, #1ed760);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      cursor: pointer;
+      transition: transform 0.12s ease;
+    }
+    .xiaoya-vol-range::-webkit-slider-thumb:hover {
+      transform: scale(1.12);
+    }
+    .xiaoya-vol-actions {
+      display: grid;
+      grid-template-columns: 1fr 1.2fr 1fr;
+      gap: 6px;
+    }
+    .xiaoya-vol-btn {
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid rgba(128, 128, 128, 0.24);
+      background: rgba(128, 128, 128, 0.12);
+      color: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .xiaoya-vol-btn:hover {
+      background: rgba(128, 128, 128, 0.24);
+      border-color: rgba(128, 128, 128, 0.42);
+    }
+    .xiaoya-vol-btn.is-active {
+      color: var(--color-primary, #1ed760);
+      border-color: var(--color-primary, #1ed760);
+    }
+    .xiaoya-vol-hint {
+      font-size: 11px;
+      opacity: 0.68;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .xiaoya-vol-hint-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    `,
+    { id: "xiaoya-volume-popover-style" },
+  );
+
+  // Floating quick volume popover mounted at document body so playerbar clipping never affects it
+  const VolumePopover = defineComponent({
+    setup() {
+      const onWheel = (e) => {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 2 : -2;
+        applySpeakerVolume(state.speakerVolume + delta, { immediate: false, persist: true });
+      };
+
+      return () => {
+        if (!popoverOpen.value || !state.enabled) return null;
+        const pct = clampVolume(state.speakerVolume);
+        const posStyle =
+          popoverPos.left !== null
+            ? `left:${popoverPos.left}px;bottom:${popoverPos.bottom}px;`
+            : `right:${popoverPos.right}px;bottom:${popoverPos.bottom}px;`;
+        const trackBg = `background:linear-gradient(to right, var(--color-primary, #1ed760) 0%, var(--color-primary, #1ed760) ${pct}%, rgba(128,128,128,0.28) ${pct}%, rgba(128,128,128,0.28) 100%);`;
+
+        return h(
+          "div",
+          {
+            id: "xiaoya-volume-popover-root",
+            class: "xiaoya-vol-popover no-drag",
+            style: posStyle,
+            onWheel,
+            onPointerdown: (e) => e.stopPropagation(),
+            onClick: (e) => e.stopPropagation(),
+          },
+          [
+            h("div", { class: "xiaoya-vol-header" }, [
+              h("span", { class: "xiaoya-vol-title" }, "小雅 Home 音量"),
+              h("span", { class: "xiaoya-vol-pct" }, pct <= 0 ? "静音" : `${pct}%`),
+            ]),
+            h("div", { class: "xiaoya-vol-slider-wrap" }, [
+              h("input", {
+                type: "range",
+                class: "xiaoya-vol-range",
+                min: 0,
+                max: 100,
+                step: 1,
+                value: pct,
+                style: trackBg,
+                onPointerdown: () => {
+                  isDraggingVolume.value = true;
+                },
+                onPointerup: () => {
+                  isDraggingVolume.value = false;
+                },
+                onPointercancel: () => {
+                  isDraggingVolume.value = false;
+                },
+                onInput: (e) => {
+                  isDraggingVolume.value = true;
+                  applySpeakerVolume(e.target.value, { immediate: false, persist: false });
+                },
+                onChange: (e) => {
+                  isDraggingVolume.value = false;
+                  applySpeakerVolume(e.target.value, { immediate: true, persist: true });
+                },
+              }),
+            ]),
+            h("div", { class: "xiaoya-vol-actions" }, [
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "xiaoya-vol-btn",
+                  onClick: () => applySpeakerVolume(pct - 5, { immediate: true, persist: true }),
+                },
+                "-5%",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "xiaoya-vol-btn" + (pct <= 0 ? " is-active" : ""),
+                  onClick: () => toggleSpeakerMute(),
+                },
+                pct <= 0 ? "恢复音量" : "静音",
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "xiaoya-vol-btn",
+                  onClick: () => applySpeakerVolume(pct + 5, { immediate: true, persist: true }),
+                },
+                "+5%",
+              ),
+            ]),
+            h("div", { class: "xiaoya-vol-hint" }, [
+              h(
+                "span",
+                { class: "xiaoya-vol-hint-text" },
+                state.connected ? "支持滚轮微调 · 电脑已自动静音" : "未连接：" + (state.lastError || "请检查网络"),
+              ),
+            ]),
+          ],
+        );
+      };
+    },
+  });
+
+  if (typeof ctx.ui.mount === "function") {
+    mountedPopoverDispose = ctx.ui.mount("body", VolumePopover, {
+      id: "xiaoya-volume-popover",
+      position: "append",
+    });
+  }
+
+  const onDocumentPointerDown = (e) => {
+    const btn = e.target?.closest?.("button");
+    if (btn && typeof btn.getBoundingClientRect === "function") {
+      lastPointerDown = {
+        time: Date.now(),
+        rect: btn.getBoundingClientRect(),
+      };
+    }
+    if (!popoverOpen.value) return;
+    if (Date.now() - popoverOpenedAt < 180) return;
+    const root = document.getElementById("xiaoya-volume-popover-root");
+    if (root && root.contains(e.target)) return;
+    closePopover();
+  };
+
+  const onDocumentKeyDown = (e) => {
+    if (e.key === "Escape" && popoverOpen.value) {
+      closePopover();
+    }
+  };
+
+  const onWindowResize = () => {
+    if (popoverOpen.value) updatePopoverPosition();
+  };
+
+  document.addEventListener("pointerdown", onDocumentPointerDown, true);
+  document.addEventListener("keydown", onDocumentKeyDown, true);
+  window.addEventListener("resize", onWindowResize);
+
   // Shared Vue control panel for both Settings & Sidebar Page
   const Button = defineAsyncComponent(ctx.ui.components.Button);
   const Switch = defineAsyncComponent(ctx.ui.components.Switch);
@@ -355,15 +793,13 @@ export function activate(ctx) {
       };
 
       const onVolumeChange = (e) => {
-        const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-        state.speakerVolume = v;
+        isDraggingVolume.value = true;
+        applySpeakerVolume(e.target.value, { immediate: false, persist: false });
       };
 
-      const onVolumeCommit = async (e) => {
-        const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-        state.speakerVolume = v;
-        await sendControl("volume", v);
-        await saveSettings();
+      const onVolumeCommit = (e) => {
+        isDraggingVolume.value = false;
+        applySpeakerVolume(e.target.value, { immediate: true, persist: true });
       };
 
       return () =>
@@ -382,7 +818,7 @@ export function activate(ctx) {
                   { style: "font-size:12px;opacity:.7;margin-top:2px;" },
                   state.enabled
                     ? state.connected
-                      ? "已连接 · 电脑已自动静音，歌词与进度同步"
+                      ? "已连接 · 电脑已自动静音，可点播放栏音量图标快调"
                       : "未连接：" + (state.lastError || "请检查网络")
                     : "当前使用电脑扬声器播放",
                 ),
@@ -438,7 +874,7 @@ export function activate(ctx) {
             [
               h("div", { style: "display:flex;justify-content:space-between;font-size:13px;" }, [
                 h("span", { style: "font-weight:600;" }, "小雅硬件音量"),
-                h("span", {}, `${state.speakerVolume}%`),
+                h("span", {}, state.speakerVolume <= 0 ? "静音" : `${state.speakerVolume}%`),
               ]),
               h("input", {
                 type: "range",
@@ -449,7 +885,15 @@ export function activate(ctx) {
                 onChange: onVolumeCommit,
                 style: "width:100%;",
               }),
-              h("div", { style: "display:flex;gap:8px;" }, [
+              h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;" }, [
+                h(
+                  Button,
+                  {
+                    size: "xs",
+                    onClick: () => toggleSpeakerMute(),
+                  },
+                  { default: () => (state.speakerVolume <= 0 ? "恢复音量" : "静音音箱") },
+                ),
                 h(
                   Button,
                   {
@@ -483,8 +927,19 @@ export function activate(ctx) {
     sidebar: true,
   });
 
-  // Restore PC volume on deactivate
+  // Restore PC volume and clean up DOM listeners/mounts on deactivate
   ctx.dispose(() => {
+    clearPendingVolumeTimer();
+    closePopover();
+    document.removeEventListener("pointerdown", onDocumentPointerDown, true);
+    document.removeEventListener("keydown", onDocumentKeyDown, true);
+    window.removeEventListener("resize", onWindowResize);
+    if (typeof mountedPopoverDispose === "function") {
+      try {
+        mountedPopoverDispose();
+      } catch (_) {}
+      mountedPopoverDispose = null;
+    }
     if (state.enabled) {
       void sendControl("stop");
       restorePcVolume();
